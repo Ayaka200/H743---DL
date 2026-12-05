@@ -105,7 +105,7 @@ int main(void)
   Int_LCD_Init(ST7789_INVON,0x01);
   Int_LCD_Clear();
   Int_LCD_Fill(LCD_BLACK);
-  Int_LCD_SetRotation(-90);
+  Int_LCD_SetRotation(180);
   Int_LCD_ShowImage16(0,0,240,240,Int_LCD_Image);
   Int_LCD_Updata();                    /* 第一次刷屏（阻塞，之后只刷脏区域） */
   /* USER CODE END 2 */
@@ -121,7 +121,9 @@ int main(void)
     Int_LCD_ShowChinese(112,0,"卡",LCD_BLACK,LCD_WHITE);
     Int_LCD_ShowChinese(128,0,"蒂",LCD_BLACK,LCD_WHITE);
     Int_LCD_Updata();                  /* 只刷“斯卡蒂”那一小块脏区域 */
-
+    // Int_LCD_SetRotation(90);
+    // Int_LCD_ShowImage16(0,0,240,240,Int_LCD_Image);
+    // Int_LCD_Updata();
   }
   /* USER CODE END 3 */
 }

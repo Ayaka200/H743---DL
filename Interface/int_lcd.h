@@ -43,6 +43,7 @@
 void Int_LCD_WriteCmd(uint8_t Command);
 void Int_LCD_WriteData(uint8_t Data);
 void Int_LCD_WriteDataBuf(const uint8_t *buf, uint32_t len);
+void Int_LCD_SendData_DMA(const uint8_t *buf, uint32_t len);
 
 /* ============================ 初始化与控制 ============================ */
 

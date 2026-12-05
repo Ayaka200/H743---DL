@@ -372,6 +372,16 @@ const ChineseCell LCD_16X16CH[] =
 
 /* ============================ 底层写屏 ============================ */
 
+// 定义一个标志位，用于等待DMA发送
+static volatile uint8_t s_tx_done =0;
+
+// 回调函数
+void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi) {
+	if (hspi->Instance == SPI6) {
+		s_tx_done = 1;
+	}
+}
+
 /**
  * @brief 发送指令
  * @param Command 指令
@@ -412,6 +422,19 @@ void Int_LCD_WriteDataBuf(const uint8_t *buf, uint32_t len)
 		len -= n;
 	}
 	LCD_CS_HIGH();
+}
+
+
+void Int_LCD_SendData_DMA(const uint8_t *buf, uint32_t len) {
+	// 重置标志位
+	s_tx_done =0;
+	// 长度限制
+	while (len > 0) {
+		uint16_t n = (len > 32768u) ? 32768u : (uint16_t)len;
+		if ((hspi6.hdmatx == NULL) ||(HAL_SPI_Transmit_DMA(&hspi6, (uint8_t *)buf, len) != HAL_OK)) return;
+	}
+
+	while (s_tx_done == 0) { }
 }
 
 /* ============================ 初始化与控制 ============================ */
@@ -878,7 +901,8 @@ void Int_LCD_Printf(int16_t X, int16_t Y, uint8_t Size, uint16_t Color, uint16_t
  */
 void Int_LCD_Updata(void)
 {
-    static uint16_t line[LCD_WIDTH];
+    // static uint16_t line[LCD_WIDTH];
+	static uint16_t line[LCD_WIDTH] __attribute__((section(".ram_d3")));
     uint16_t x0, y0, x1, y1, w;
     uint16_t row, col;
 
@@ -889,7 +913,9 @@ void Int_LCD_Updata(void)
     w = (uint16_t)(x1 - x0 + 1);
 
     Int_LCD_SetCursor(x0, y0, x1, y1);
-
+	// 拉低片选，持续传输
+	LCD_DC_HIGH();
+	LCD_CS_LOW();
     for (row = y0; row <= y1; row++)
     {
         const uint16_t *src = &lcd_fb[(uint32_t)row * LCD_WIDTH + x0];
@@ -897,9 +923,11 @@ void Int_LCD_Updata(void)
         {
             line[col] = (uint16_t)((src[col] << 8) | (src[col] >> 8));   /* 转大端 */
         }
-        Int_LCD_WriteDataBuf((const uint8_t *)line, w * 2);
+        // Int_LCD_WriteDataBuf((const uint8_t *)line, w * 2);
+    	Int_LCD_SendData_DMA((const uint8_t *)line,w * 2);
     }
 
+	LCD_CS_HIGH();
     /* 清脏区 */
     s_dirty_x0 = LCD_WIDTH; s_dirty_y0 = LCD_HEIGHT;
     s_dirty_x1 = 0; s_dirty_y1 = 0;
