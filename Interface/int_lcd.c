@@ -383,8 +383,10 @@ void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi) {
 }
 
 /**
- * @brief 发送指令
- * @param Command 指令
+ * @brief  向 ST7789 发送一条命令
+ * @param  Command 命令字（见 int_lcd_reg.h 中的 ST7789_xxx 宏）
+ * @note   DC=0 表示命令；时序为 CS 拉低 -> 发 1 字节 -> CS 拉高。
+ *         属于最底层写操作，不改变显示窗口。
  */
 void Int_LCD_WriteCmd(uint8_t Command)
 {
@@ -395,8 +397,9 @@ void Int_LCD_WriteCmd(uint8_t Command)
 }
 
 /**
- * @brief 发送数据
- * @param Data 数据
+ * @brief  向 ST7789 发送 1 字节参数或数据
+ * @param  Data 要发送的字节
+ * @note   DC=1；通常紧跟在 WriteCmd 之后，用于写命令参数（如 COLMOD、MADCTL）。
  */
 void Int_LCD_WriteData(uint8_t Data)
 {
@@ -407,9 +410,13 @@ void Int_LCD_WriteData(uint8_t Data)
 }
 
 /**
- * @brief 发送数据块
- * @param buf 数据缓冲区
- * @param len 长度
+ * @brief  阻塞方式批量发送数据（命令参数或 RGB565 像素流）
+ * @param  buf 数据首地址
+ * @param  len 字节数
+ * @note   1. 全程 DC=1，CS 在整段传输期间保持低，结束后拉高；
+ *         2. HAL_SPI_Transmit 的 Size 为 uint16，单次上限 65535，
+ *            因此内部按 32768 字节分块循环发送，调用方不必关心长度；
+ *         3. CPU 全程等待，适合小数据量（命令参数、单色块）。
  */
 void Int_LCD_WriteDataBuf(const uint8_t *buf, uint32_t len)
 {
@@ -425,16 +432,32 @@ void Int_LCD_WriteDataBuf(const uint8_t *buf, uint32_t len)
 }
 
 
-void Int_LCD_SendData_DMA(const uint8_t *buf, uint32_t len) {
-	// 重置标志位
-	s_tx_done =0;
-	// 长度限制
-	while (len > 0) {
+/**
+ * @brief  DMA 方式批量发送数据，并等待每一块传输完成
+ * @param  buf 数据首地址；必须位于 BDMA 可访问的内存（D2/D3 SRAM），不能是 DTCM
+ * @param  len 字节数
+ * @note   1. 按 32768 字节分块（HAL 长度字段为 uint16），每块都:
+ *            清 s_tx_done -> HAL_SPI_Transmit_DMA -> 死等回调置位；
+ *         2. 块与块之间必须等待，否则下一块会覆盖 DMA 正在读取的缓冲，
+ *            表现为画面只更新一部分或出现撕裂；
+ *         3. 属于“同步 DMA”：省掉 CPU 逐字节搬运，但调用期间 CPU 仍在等待；
+ *         4. 若 hspi6.hdmatx 为空或启动失败直接返回，不置错误标志。
+ */
+void Int_LCD_SendData_DMA(const uint8_t *buf, uint32_t len)
+{
+	while (len > 0)
+	{
 		uint16_t n = (len > 32768u) ? 32768u : (uint16_t)len;
-		if ((hspi6.hdmatx == NULL) ||(HAL_SPI_Transmit_DMA(&hspi6, (uint8_t *)buf, len) != HAL_OK)) return;
-	}
 
-	while (s_tx_done == 0) { }
+		s_tx_done = 0;
+		if ((hspi6.hdmatx == NULL) ||
+			(HAL_SPI_Transmit_DMA(&hspi6, (uint8_t *)buf, n) != HAL_OK))
+			return;
+		while (s_tx_done == 0) { }
+
+		buf += n;
+		len -= n;
+	}
 }
 
 /* ============================ 初始化与控制 ============================ */
@@ -482,7 +505,11 @@ static uint16_t s_dirty_x1 = 0;
 static uint16_t s_dirty_y1 = 0;
 
 /**
- * @brief 标记脏区域（合并最小外接矩形）
+ * @brief  把一个矩形区域并入脏区包围盒
+ * @param  x0/y0 左上角逻辑坐标
+ * @param  x1/y1 右下角逻辑坐标
+ * @note   只扩大不缩小；多次小改动会被合并成一个大矩形，
+ *         由 Updata 一次性刷新，减少 SPI 传输次数。
  */
 static inline void Int_LCD_MarkDirty(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
@@ -493,7 +520,8 @@ static inline void Int_LCD_MarkDirty(uint16_t x0, uint16_t y0, uint16_t x1, uint
 }
 
 /**
- * @brief 标记全屏脏
+ * @brief  把整屏标记为脏区，下次 Updata 会刷新全部 240x240 像素
+ * @note   全屏填充、换图、切换旋转方向后都应调用（相关函数内部已自动调用）。
  */
 static inline void Int_LCD_MarkDirtyAll(void)
 {
@@ -501,7 +529,10 @@ static inline void Int_LCD_MarkDirtyAll(void)
 }
 
 /**
- * @brief 写一个像素到帧缓冲（逻辑坐标，自动夹取）
+ * @brief  把一个像素写入帧缓冲（带边界裁剪，不标脏区）
+ * @param  x/y 逻辑坐标（0~239），越界自动忽略
+ * @param  Color RGB565 颜色
+ * @note   仅供内部绘图函数使用；调用者负责最终 MarkDirty。
  */
 static inline void Int_LCD_FBWritePixel(uint16_t x, uint16_t y, uint16_t Color)
 {
@@ -514,11 +545,13 @@ static inline void Int_LCD_FBWritePixel(uint16_t x, uint16_t y, uint16_t Color)
 
 
 /**
- * @brief 设置显示窗口（光标区域，内部自动叠加当前方向偏移）
- * @param x0 起点列
- * @param y0 起点行
- * @param x1 终点列
- * @param y1 终点行
+ * @brief  设置 ST7789 显示窗口并进入写 GRAM 状态
+ * @param  x0/y0 窗口左上角逻辑坐标
+ * @param  x1/y1 窗口右下角逻辑坐标
+ * @note   1. 内部自动叠加当前旋转方向的静态偏移 s_xoff/s_yoff
+ *            （1.54 寸面板在 240x320 GRAM 上并非从第 0 行开始显示）；
+ *         2. 依次发送 CASET、RASET，最后发 RAMWR，之后写入的数据都进该窗口；
+ *         3. 所有刷屏路径都必须经过本函数，偏移才能统一生效。
  */
 void Int_LCD_SetCursor(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
@@ -541,8 +574,9 @@ void Int_LCD_SetCursor(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 }
 
 /**
- * @brief 全屏填充颜色（写入帧缓冲）
- * @param Color RGB565 颜色
+ * @brief  整屏填充单一颜色（只改帧缓冲，不直接写屏）
+ * @param  Color RGB565 颜色
+ * @note   遍历 lcd_fb 写入并 MarkDirtyAll，需再调用 Updata 才会显示。
  */
 void Int_LCD_Fill(uint16_t Color)
 {
@@ -555,12 +589,11 @@ void Int_LCD_Fill(uint16_t Color)
 }
 
 /**
- * @brief 填充矩形区域（写入帧缓冲）
- * @param x0 起点列
- * @param y0 起点行
- * @param x1 终点列
- * @param y1 终点行
- * @param Color 颜色
+ * @brief  填充矩形区域（只改帧缓冲）
+ * @param  x0/y0 起点逻辑坐标
+ * @param  x1/y1 终点逻辑坐标（内部自动交换，支持反向输入）
+ * @param  Color RGB565 颜色
+ * @note   逐像素写 lcd_fb 并标脏，需 Updata 后可见。
  */
 void Int_LCD_FillRect(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, uint16_t Color)
 {
@@ -581,7 +614,8 @@ void Int_LCD_FillRect(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, uint16
 }
 
 /**
- * @brief 清屏（黑色）
+ * @brief  清屏：把帧缓冲全部填成黑色并标记整屏脏
+ * @note   等价于 Fill(LCD_BLACK)，不会立即写屏，需 Updata。
  */
 void Int_LCD_Clear(void)
 {
@@ -589,11 +623,10 @@ void Int_LCD_Clear(void)
 }
 
 /**
- * @brief 清空指定矩形区域（黑色，写入帧缓冲）
- * @param x 左上角列
- * @param y 左上角行
- * @param Width 宽度
- * @param Height 高度
+ * @brief  清除指定矩形区域（填黑）
+ * @param  x/y 左上角逻辑坐标
+ * @param  Width/Height 区域宽高
+ * @note   只改帧缓冲并标脏，需 Updata 后可见。
  */
 void Int_LCD_ClearArea(uint16_t x, uint16_t y, uint16_t Width, uint16_t Height)
 {
@@ -604,14 +637,13 @@ void Int_LCD_ClearArea(uint16_t x, uint16_t y, uint16_t Width, uint16_t Height)
 /* ============================ 图像与字符 ============================ */
 
 /**
- * @brief 显示图像（1 位点阵，页式布局：每 8 行一页，bit0 为页内首行、bit 高位为左侧）
- * @param x 左上角列
- * @param y 左上角行
- * @param width 宽度（像素）
- * @param height 高度（像素）
- * @param Image 图像点阵
- * @param Color 前景色
- * @param BackColor 背景色
+ * @brief  显示单色（1bpp）位图或字模
+ * @param  x/y 左上角逻辑坐标
+ * @param  width/height 图像宽高（像素）
+ * @param  Image 位图数据：纵向取模，每字节代表同列连续 8 行，bit0 为页内首行
+ * @param  Color 前景色（位为 1 的像素）
+ * @param  BackColor 背景色（位为 0 的像素）
+ * @note   逐像素写帧缓冲，适合图标与单色图片；彩色图片请用 ShowImage16。
  */
 void Int_LCD_ShowImage(uint16_t x, uint16_t y, uint16_t width, uint16_t height, const uint8_t *Image, uint16_t Color, uint16_t BackColor)
 {
@@ -634,12 +666,12 @@ void Int_LCD_ShowImage(uint16_t x, uint16_t y, uint16_t width, uint16_t height, 
 }
 
 /**
- * @brief 显示 RGB565 图像（行优先、高字节在前）
- * @param x 左上角列
- * @param y 左上角行
- * @param width 宽度（像素）
- * @param height 高度（像素）
- * @param Image 图像数据（width*height*2 字节）
+ * @brief  显示 RGB565 彩色图像
+ * @param  x/y 左上角逻辑坐标
+ * @param  width/height 图像宽高（像素）
+ * @param  Image 图像数据：每像素 2 字节，高字节在前
+ * @note   逐像素解析并写入 lcd_fb，需再调用 Updata 才显示；
+ *         摄像头帧若要直接显示，需先转成同样的“高字节在前”格式。
  */
 void Int_LCD_ShowImage16(uint16_t x, uint16_t y, uint16_t width, uint16_t height, const uint8_t *Image)
 {
@@ -662,13 +694,13 @@ void Int_LCD_ShowImage16(uint16_t x, uint16_t y, uint16_t width, uint16_t height
 }
 
 /**
- * @brief 显示一个 ASCII 字符
- * @param x 左上角列
- * @param y 左上角行
- * @param Char 字符
- * @param Size 字号（LCD_FONT_6x8 / LCD_FONT_8x16）
- * @param Color 字色
- * @param BackColor 背景色
+ * @brief  显示一个 ASCII 字符
+ * @param  x/y 左上角逻辑坐标
+ * @param  Char 字符（0x20~0x7E，越界按 '?' 处理）
+ * @param  Size 字号（12/16/24/32，对应 LCD_FONT_x 宏）
+ * @param  Color 前景色
+ * @param  BackColor 背景色
+ * @note   以 ASCII-0x20 为索引查字库，逐像素写帧缓冲，需 Updata 后可见。
  */
 void Int_LCD_ShowChar(uint16_t x, uint16_t y, char Char, uint8_t Size, uint16_t Color, uint16_t BackColor)
 {
@@ -691,13 +723,11 @@ void Int_LCD_ShowChar(uint16_t x, uint16_t y, char Char, uint8_t Size, uint16_t 
 }
 
 /**
- * @brief 显示字符串
- * @param x 左上角列
- * @param y 左上角行
- * @param string 字符串
- * @param Size 字号
- * @param Color 字色
- * @param BackColor 背景色
+ * @brief  显示 ASCII 字符串
+ * @param  x/y 起始逻辑坐标
+ * @param  string 以 '\0' 结尾的字符串
+ * @param  Size/Color/BackColor 同 ShowChar
+ * @note   按字符宽度自动横向排列；超出屏幕的部分由写点函数裁掉，不会越界。
  */
 void Int_LCD_ShowString(uint16_t x, uint16_t y, char *string, uint8_t Size, uint16_t Color, uint16_t BackColor)
 {
@@ -708,7 +738,11 @@ void Int_LCD_ShowString(uint16_t x, uint16_t y, char *string, uint8_t Size, uint
 }
 
 /**
- * @brief 显示无符号数字
+ * @brief  显示无符号十进制整数
+ * @param  x/y 起始坐标
+ * @param  Num 待显示数值
+ * @param  Length 显示位数（不足时高位补 0）
+ * @param  Size/Color/BackColor 同 ShowChar
  */
 void Int_LCD_ShowNum(uint16_t x, uint16_t y, uint32_t Num, uint8_t Length, uint8_t Size, uint16_t Color, uint16_t BackColor)
 {
@@ -725,7 +759,11 @@ void Int_LCD_ShowNum(uint16_t x, uint16_t y, uint32_t Num, uint8_t Length, uint8
 }
 
 /**
- * @brief 显示带符号数字
+ * @brief  显示有符号十进制整数
+ * @param  x/y 起始坐标
+ * @param  Num 待显示数值（可为负，最高位显示 '-'）
+ * @param  Length 数字位数（不含符号位）
+ * @param  Size/Color/BackColor 同 ShowChar
  */
 void Int_LCD_ShowSignedNum(uint16_t x, uint16_t y, int32_t Num, uint8_t Length, uint8_t Size, uint16_t Color, uint16_t BackColor)
 {
@@ -754,7 +792,12 @@ void Int_LCD_ShowSignedNum(uint16_t x, uint16_t y, int32_t Num, uint8_t Length, 
 }
 
 /**
- * @brief 显示十六进制数字
+ * @brief  显示十六进制数（大写）
+ * @param  x/y 起始坐标
+ * @param  Num 待显示数值
+ * @param  Length 显示位数（例如 4 表示 4 位十六进制）
+ * @param  Size/Color/BackColor 同 ShowChar
+ * @note   调试寄存器常用，例如显示 OV5640 的 0x300A/0x300B。
  */
 void Int_LCD_ShowHexNum(uint16_t x, uint16_t y, uint32_t Num, uint8_t Length, uint8_t Size, uint16_t Color, uint16_t BackColor)
 {
@@ -777,7 +820,10 @@ void Int_LCD_ShowHexNum(uint16_t x, uint16_t y, uint32_t Num, uint8_t Length, ui
 }
 
 /**
- * @brief 显示二进制数字
+ * @brief  显示二进制数
+ * @param  x/y 起始坐标
+ * @param  Num 待显示数值（按 32 位输出，高位补 0）
+ * @param  Size/Color/BackColor 同 ShowChar
  */
 void Int_LCD_ShowBinNum(uint16_t x, uint16_t y, uint32_t Num, uint8_t Size, uint16_t Color, uint16_t BackColor)
 {
@@ -805,7 +851,13 @@ void Int_LCD_ShowBinNum(uint16_t x, uint16_t y, uint32_t Num, uint8_t Size, uint
 }
 
 /**
- * @brief 显示浮点数
+ * @brief  显示浮点数
+ * @param  x/y 起始坐标
+ * @param  Number 待显示数值
+ * @param  IntLength 整数部分位数
+ * @param  FraLength 小数部分位数
+ * @param  Size/Color/BackColor 同 ShowChar
+ * @note   内部先放大取整再逐位输出，注意 FraLength 过大会超出显示宽度。
  */
 void Int_LCD_ShowFloatNum(uint16_t x, uint16_t y, double Number, uint8_t IntLength, uint8_t FraLength, uint8_t Size, uint16_t Color, uint16_t BackColor)
 {
@@ -840,12 +892,12 @@ void Int_LCD_ShowFloatNum(uint16_t x, uint16_t y, double Number, uint8_t IntLeng
 }
 
 /**
- * @brief 显示汉字（16x16）
- * @param x 左上角列
- * @param y 左上角行
- * @param Chinese 汉字字符串（UTF-8）
- * @param Color 字色
- * @param BackColor 背景色
+ * @brief  显示一个 GB2312 汉字
+ * @param  x/y 左上角坐标
+ * @param  Chinese 指向 2 字节汉字内码的字符串
+ * @param  Color 前景色
+ * @param  BackColor 背景色
+ * @note   按内码在字库中查表，仅支持字库中已有的常用汉字。
  */
 void Int_LCD_ShowChinese(uint16_t x, uint16_t y, char *Chinese, uint16_t Color, uint16_t BackColor)
 {
@@ -880,7 +932,11 @@ void Int_LCD_ShowChinese(uint16_t x, uint16_t y, char *Chinese, uint16_t Color, 
 }
 
 /**
- * @brief 格式化显示（类似 printf）
+ * @brief  格式化打印（用法类似 printf）
+ * @param  X/Y 起始坐标
+ * @param  Size/Color/BackColor 同 ShowChar
+ * @param  format 格式串，后接可变参数
+ * @note   内部使用 vsnprintf，缓冲区长度有限，过长的字符串会被截断。
  */
 void Int_LCD_Printf(int16_t X, int16_t Y, uint8_t Size, uint16_t Color, uint16_t BackColor, char *format, ...)
 {
@@ -895,9 +951,13 @@ void Int_LCD_Printf(int16_t X, int16_t Y, uint8_t Size, uint16_t Color, uint16_t
 }
 
 /**
- * @brief 刷新缓存（把帧缓冲的脏区域刷到屏幕，阻塞发送）
- * @note  绘图函数只改帧缓冲；调一次本函数才真正更新屏幕。
- *        第一步为阻塞发送；第四阶段后续可换成 DMA。
+ * @brief  把帧缓冲的脏区刷新到屏幕
+ * @note   1. 无脏区时直接返回（s_dirty_x0 > s_dirty_x1），开销接近 0；
+ *         2. 按脏区包围盒调用 SetCursor 设置窗口，随后逐行处理：
+ *            把 lcd_fb 中的 uint16 做“小端 -> 大端”字节交换，写入发送缓冲 line；
+ *         3. line 位于 .ram_d3（SRAM4），BDMA 可直接访问；放 DTCM 会导致读到旧数据；
+ *         4. 逐行调用 SendData_DMA，整帧 CS 保持低，结束后统一拉高并清脏区；
+ *         5. 所有绘图函数只改内存，必须显式调用本函数才会真正上屏。
  */
 void Int_LCD_Updata(void)
 {
@@ -940,7 +1000,10 @@ static uint8_t Int_LCD_IsInAngle(int16_t X, int16_t Y, int16_t StartAngle, int16
 static uint8_t Int_LCD_pnpoly(uint8_t nvert, int16_t *vertx, int16_t *verty, int16_t testx, int16_t testy);
 
 /**
- * @brief 画点（写入帧缓冲）
+ * @brief  画一个点（写入帧缓冲）
+ * @param  x/y 逻辑坐标，越界自动忽略
+ * @param  Color RGB565 颜色
+ * @note   只改 lcd_fb，需 Updata 后可见。
  */
 void Int_LCD_DrawPoint(int16_t x, int16_t y, uint16_t Color)
 {
@@ -951,7 +1014,11 @@ void Int_LCD_DrawPoint(int16_t x, int16_t y, uint16_t Color)
 }
 
 /**
- * @brief 画线（Bresenham 算法）
+ * @brief  画直线（Bresenham 算法）
+ * @param  X0/Y0 起点坐标
+ * @param  X1/Y1 终点坐标
+ * @param  Color RGB565 颜色
+ * @note   支持任意斜率，逐点写入帧缓冲，不处理抗锯齿。
  */
 void Int_LCD_DrawLine(int16_t X0, int16_t Y0, int16_t X1, int16_t Y1, uint16_t Color)
 {
@@ -1032,13 +1099,11 @@ void Int_LCD_DrawLine(int16_t X0, int16_t Y0, int16_t X1, int16_t Y1, uint16_t C
 }
 
 /**
- * @brief 画矩形
- * @param X 左上角列
- * @param Y 左上角行
- * @param Width 宽度
- * @param Height 高度
- * @param IsFilled 是否填充（LCD_UNFILLED / LCD_FILLED）
- * @param Color 颜色
+ * @brief  画矩形
+ * @param  X/Y 左上角坐标
+ * @param  Width/Height 宽高（像素）
+ * @param  IsFilled 1=实心，0=空心（只画边框）
+ * @param  Color RGB565 颜色
  */
 void Int_LCD_DrawRectangle(int16_t X, int16_t Y, uint16_t Width, uint16_t Height, uint8_t IsFilled, uint16_t Color)
 {
@@ -1070,7 +1135,11 @@ void Int_LCD_DrawRectangle(int16_t X, int16_t Y, uint16_t Width, uint16_t Height
 }
 
 /**
- * @brief 画三角形
+ * @brief  画三角形
+ * @param  X0/Y0、X1/Y1、X2/Y2 三个顶点坐标
+ * @param  IsFilled 1=实心，0=空心（只画三条边）
+ * @param  Color RGB565 颜色
+ * @note   实心填充采用扫描线 + 点在多边形内判断，边界点会有逐点计算开销。
  */
 void Int_LCD_DrawTriangle(int16_t X0, int16_t Y0, int16_t X1, int16_t Y1, int16_t X2, int16_t Y2, uint8_t IsFilled, uint16_t Color)
 {
@@ -1110,7 +1179,11 @@ void Int_LCD_DrawTriangle(int16_t X0, int16_t Y0, int16_t X1, int16_t Y1, int16_
 }
 
 /**
- * @brief 画圆（Bresenham 算法）
+ * @brief  画圆
+ * @param  X/Y 圆心坐标
+ * @param  Radius 半径（像素）
+ * @param  IsFilled 1=实心，0=空心
+ * @param  Color RGB565 颜色
  */
 void Int_LCD_DrawCircle(int16_t X, int16_t Y, uint16_t Radius, uint8_t IsFilled, uint16_t Color)
 {
@@ -1173,7 +1246,11 @@ void Int_LCD_DrawCircle(int16_t X, int16_t Y, uint16_t Radius, uint8_t IsFilled,
 }
 
 /**
- * @brief 画椭圆
+ * @brief  画椭圆
+ * @param  X/Y 椭圆中心坐标
+ * @param  A/B 横轴、纵轴半径
+ * @param  IsFilled 1=实心，0=空心
+ * @param  Color RGB565 颜色
  */
 void Int_LCD_DrawEllipse(int16_t X, int16_t Y, uint16_t A, uint16_t B, uint8_t IsFilled, uint16_t Color)
 {
@@ -1260,7 +1337,11 @@ void Int_LCD_DrawEllipse(int16_t X, int16_t Y, uint16_t A, uint16_t B, uint8_t I
 /* ============================ 内部工具函数 ============================ */
 
 /**
- * @brief 判断点是否在指定角度范围内
+ * @brief  判断某点相对圆心的角度是否落在指定扇区内
+ * @param  X/Y 待判定点相对于圆心的坐标
+ * @param  StartAngle/EndAngle 扇区起止角度（度）
+ * @retval 1=在扇区内，0=不在
+ * @note   内部把角度归一化到 0~360，供 DrawArc 的填充判定使用。
  */
 static uint8_t Int_LCD_IsInAngle(int16_t X, int16_t Y, int16_t StartAngle, int16_t EndAngle)
 {
@@ -1286,7 +1367,12 @@ static uint8_t Int_LCD_IsInAngle(int16_t X, int16_t Y, int16_t StartAngle, int16
 }
 
 /**
- * @brief 判断点是否在三角形内（W. Randolph Franklin pnpoly 算法）
+ * @brief  射线法判断点是否在多边形内部
+ * @param  nvert 顶点个数
+ * @param  vertx/verty 顶点 X/Y 坐标数组
+ * @param  testx/testy 待判定点坐标
+ * @retval 1=在内部，0=在外部
+ * @note   供 DrawTriangle 实心填充使用。
  */
 static uint8_t Int_LCD_pnpoly(uint8_t nvert, int16_t *vertx, int16_t *verty, int16_t testx, int16_t testy)
 {
@@ -1304,7 +1390,12 @@ static uint8_t Int_LCD_pnpoly(uint8_t nvert, int16_t *vertx, int16_t *verty, int
 }
 
 /**
- * @brief 画圆弧（借用 Bresenham 画圆）
+ * @brief  画圆弧或扇形
+ * @param  X/Y 圆心坐标
+ * @param  Radius 半径
+ * @param  StartAngle/EndAngle 起止角度（度，0° 指向 +X 轴，顺时针为正）
+ * @param  IsFilled 1=填充扇形，0=只画弧线
+ * @param  Color RGB565 颜色
  */
 void Int_LCD_DrawArc(int16_t X, int16_t Y, uint16_t Radius, int16_t StartAngle, int16_t EndAngle, uint8_t IsFilled, uint16_t Color)
 {
@@ -1370,8 +1461,15 @@ void Int_LCD_DrawArc(int16_t X, int16_t Y, uint16_t Radius, int16_t StartAngle, 
 }
 /*----------------------------------------------------------------------------------------------------*/
 /**
- * @brief 图像反转
- * @param Rotation 旋转角度
+ * @brief  设置屏幕显示方向
+ * @param  Rotation 旋转角度：0 / 90 / 180 / 270（-90 按 270 处理）
+ * @note   1. MADCTL 取值查表：0x00 / 0x60 / 0xC0 / 0xA0，
+ *            同时决定行、列扫描方向与 RGB/BGR 顺序；
+ *         2. 1.54 寸面板在 240x320 GRAM 上并非从 (0,0) 开始，
+ *            所以每个方向要配不同的静态偏移 s_xoff/s_yoff（0 或 80），
+ *            由 SetCursor 自动叠加到 CASET/RASET；
+ *         3. 只改扫描方向和偏移，不会重绘已有画面；
+ *            旋转后必须把整屏标脏并重新 Updata 才能看到效果。
  */
 void Int_LCD_SetRotation(int16_t Rotation) {
 	static const uint8_t  madctl[4] = {0x00, 0x60, 0xC0, 0xA0};
@@ -1393,8 +1491,10 @@ void Int_LCD_SetRotation(int16_t Rotation) {
 }
 
 /**
- * @brief 更改睡眠模式
- * @param SleepMode
+ * @brief  进入或退出睡眠模式
+ * @param  SleepMode ST7789_SLPIN（睡眠）或 ST7789_SLPOUT（唤醒）
+ * @note   退出睡眠后内部延时 120ms，满足手册 ≥120ms 的要求；
+ *         睡眠不影响背光引脚，也不清 GRAM 内容。
  */
 void Int_LCD_SetSleep(uint8_t SleepMode) {
 	Int_LCD_WriteCmd(SleepMode);
@@ -1402,8 +1502,10 @@ void Int_LCD_SetSleep(uint8_t SleepMode) {
 }
 
 /**
- * @brief 更改显示模式
- * @param DisplayMode
+ * @brief  打开或关闭显示输出
+ * @param  DisplayMode ST7789_DISPON（开）或 ST7789_DISPOFF（关）
+ * @note   关显示只是停止面板输出，GRAM 内容仍保留，重新打开可恢复画面；
+ *         不控制背光，背光由 LCD_BL_ON/OFF 单独操作。
  */
 void Int_LCD_SetDisplay(uint8_t DisplayMode) {
 	Int_LCD_WriteCmd(DisplayMode);
