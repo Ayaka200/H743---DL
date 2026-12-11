@@ -369,7 +369,26 @@ const ChineseCell LCD_16X16CH[] =
 	0xFF,0x80,0x80,0x80,0x80,0x80,0x80,0x96,0x81,0x80,0x80,0x80,0x80,0x80,0x80,0xFF,
 
 };
+/* =============================修改SPI数据大小============================ */
+/**
+ * @16位输出
+ */
+static void Int_LCD_SetWidth16(void) {
+	if (hspi6.Init.DataSize != SPI_DATASIZE_16BIT) {
+		hspi6.Init.DataSize = SPI_DATASIZE_16BIT;
+		HAL_SPI_Init(&hspi6);
+	}
+}
 
+/**
+ * @brief 8位
+ */
+void Int_LCD_SetWidth8(void) {
+	if (hspi6.Init.DataSize != SPI_DATASIZE_8BIT) {
+		hspi6.Init.DataSize = SPI_DATASIZE_8BIT;
+		HAL_SPI_Init(&hspi6);
+	}
+}
 /* ============================ 底层写屏 ============================ */
 
 // 定义一个标志位，用于等待DMA发送
@@ -455,7 +474,7 @@ void Int_LCD_SendData_DMA(const uint8_t *buf, uint32_t len)
 			return;
 		while (s_tx_done == 0) { }
 
-		buf += n;
+		buf += (uint32_t)n*2;
 		len -= n;
 	}
 }
@@ -496,7 +515,7 @@ static uint16_t s_yoff = 0;
 /* ============================ 帧缓冲（第四阶段） ============================ */
 /* 帧缓冲放在 D2 SRAM（0x30000000，288K），CPU 往这里画，Int_LCD_Updata() 刷到屏。
    注意：链接脚本 STM32H743XX_FLASH.ld 里已添加 .ram_d2 段。 */
-uint16_t lcd_fb[LCD_WIDTH * LCD_HEIGHT] __attribute__((section(".ram_d2")));
+uint16_t lcd_fb[LCD_WIDTH * LCD_HEIGHT] __attribute__((section(".ram_axi")));
 
 /* 脏区域（逻辑坐标），由绘图函数标记，Int_LCD_Updata() 刷屏后清零 */
 static uint16_t s_dirty_x0 = LCD_WIDTH;
@@ -675,22 +694,22 @@ void Int_LCD_ShowImage(uint16_t x, uint16_t y, uint16_t width, uint16_t height, 
  */
 void Int_LCD_ShowImage16(uint16_t x, uint16_t y, uint16_t width, uint16_t height, const uint8_t *Image)
 {
-    uint16_t row, col;
+	uint16_t row, col;
 
-    if (width == 0 || height == 0 || x >= LCD_WIDTH || y >= LCD_HEIGHT) return;
-    if (x + width > LCD_WIDTH) width = LCD_WIDTH - x;
-    if (y + height > LCD_HEIGHT) height = LCD_HEIGHT - y;
+	if (width == 0 || height == 0 || x >= LCD_WIDTH || y >= LCD_HEIGHT) return;
+	if (x + width > LCD_WIDTH) width = LCD_WIDTH - x;
+	if (y + height > LCD_HEIGHT) height = LCD_HEIGHT - y;
 
-    for (row = 0; row < height; row++)
-    {
-        const uint8_t *src = Image + (uint32_t)row * width * 2;
-        uint16_t *dst = &lcd_fb[(uint32_t)(y + row) * LCD_WIDTH + x];
-        for (col = 0; col < width; col++)
-        {
-            dst[col] = (uint16_t)(((uint16_t)src[col * 2] << 8) | src[col * 2 + 1]);
-        }
-    }
-    Int_LCD_MarkDirty(x, y, (uint16_t)(x + width - 1), (uint16_t)(y + height - 1));
+	for (row = 0; row < height; row++)
+	{
+		const uint16_t *src = (const uint16_t *)Image + (uint32_t)row * width;
+		uint16_t *dst = &lcd_fb[(uint32_t)(y + row) * LCD_WIDTH + x];
+		for (col = 0; col < width; col++)
+		{
+			dst[width - 1 - col] = src[col];
+		}
+	}
+	Int_LCD_MarkDirty(x, y, (uint16_t)(x + width - 1), (uint16_t)(y + height - 1));
 }
 
 /**
@@ -962,9 +981,9 @@ void Int_LCD_Printf(int16_t X, int16_t Y, uint8_t Size, uint16_t Color, uint16_t
 void Int_LCD_Updata(void)
 {
     // static uint16_t line[LCD_WIDTH];
-	static uint16_t line[LCD_WIDTH] __attribute__((section(".ram_d3")));
+	static uint16_t line[LCD_WIDTH * ROWS_PRE_CHUNK] __attribute__((section(".ram_d3")));
     uint16_t x0, y0, x1, y1, w;
-    uint16_t row, col;
+    uint16_t row, i;
 
     if (s_dirty_x0 > s_dirty_x1) return;   /* 无脏区，什么都不做 */
 
@@ -976,17 +995,31 @@ void Int_LCD_Updata(void)
 	// 拉低片选，持续传输
 	LCD_DC_HIGH();
 	LCD_CS_LOW();
-    for (row = y0; row <= y1; row++)
+	// 确保SPI发送模式位16位
+	if (hspi6.Init.DataSize != SPI_DATASIZE_16BIT)
+	{
+		hspi6.Init.DataSize = SPI_DATASIZE_16BIT;
+		HAL_SPI_Init(&hspi6);
+	}
+    for (row = y0; row <= y1; row+=ROWS_PRE_CHUNK)
     {
-        const uint16_t *src = &lcd_fb[(uint32_t)row * LCD_WIDTH + x0];
-        for (col = 0; col < w; col++)
-        {
-            line[col] = (uint16_t)((src[col] << 8) | (src[col] >> 8));   /* 转大端 */
-        }
-        // Int_LCD_WriteDataBuf((const uint8_t *)line, w * 2);
-    	Int_LCD_SendData_DMA((const uint8_t *)line,w * 2);
-    }
+    	uint16_t rows = (y1 - row +1 > ROWS_PRE_CHUNK) ? ROWS_PRE_CHUNK : y1 - row +1;
+    	// 判断 屏宽
+    	if (w == LCD_WIDTH) {
+    		// 满宽
+    		memcpy(line,&lcd_fb[(uint32_t)row*LCD_WIDTH],(uint32_t)w*rows*2);
+    	}
+    	else {
+    		for (i = 0;i < rows;i++) {
+    			memcpy(&line[i*w],&lcd_fb[(uint32_t)(row + i) * LCD_WIDTH + x0],w*2);
+    		}
+    	}
 
+    	// memcpy(line, &lcd_fb[(uint32_t)row * LCD_WIDTH + x0], w * 2);
+    	Int_LCD_SendData_DMA((const uint8_t *)line,w * rows);
+    }
+	hspi6.Init.DataSize = SPI_DATASIZE_8BIT;
+	HAL_SPI_Init(&hspi6);
 	LCD_CS_HIGH();
     /* 清脏区 */
     s_dirty_x0 = LCD_WIDTH; s_dirty_y0 = LCD_HEIGHT;

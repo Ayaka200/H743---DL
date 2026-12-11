@@ -10,11 +10,12 @@
 #define __INT_LCD_H
 
 #include "main.h"
-
+extern uint16_t lcd_fb[];
 /* ============================ 屏幕参数 ============================ */
 
 #define LCD_WIDTH           240
 #define LCD_HEIGHT          240
+#define ROWS_PRE_CHUNK      32          // 拷贝次数
 
 /* 字库字号（参数 Size 用这两个值） */
 #define LCD_FONT_6x8        6
